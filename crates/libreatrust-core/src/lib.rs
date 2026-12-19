@@ -6,6 +6,8 @@ mod log;
 mod pac;
 mod proxy_service;
 mod resource;
+mod runtime;
+pub use runtime::io_runtime;
 mod sign;
 mod transport;
 mod types;

@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct AtrClient {
     config: ClientConfig,
+    pub(crate) udp_pool: Arc<std::sync::Mutex<std::sync::Weak<crate::L3Tunnel>>>,
     routes: Arc<Ipv4Routes>,
     session: Option<Arc<SessionMaterial>>,
     resource: Option<Arc<ResourceSnapshot>>,
@@ -25,6 +26,7 @@ impl AtrClient {
         }
         Ok(Self {
             config,
+            udp_pool: Arc::default(),
             routes: Arc::default(),
             session: None,
             resource: None,
@@ -33,10 +35,12 @@ impl AtrClient {
     }
 
     pub fn set_session(&mut self, session: SessionMaterial) {
+        self.udp_pool = Arc::default();
         self.session = Some(Arc::new(session));
     }
 
     pub fn clear_session(&mut self) {
+        self.udp_pool = Arc::default();
         self.session = None;
     }
 
@@ -45,11 +49,13 @@ impl AtrClient {
     }
 
     pub fn set_resource(&mut self, resource: ResourceSnapshot) {
+        self.udp_pool = Arc::default();
         self.routes = Arc::new(Ipv4Routes::new(&resource));
         self.resource = Some(Arc::new(resource));
     }
 
     pub fn set_resource_bytes(&mut self, bytes: Vec<u8>) {
+        self.udp_pool = Arc::default();
         self.resource_bytes = Some(bytes.into());
     }
 

@@ -3,8 +3,9 @@ pub use libreatrust_core::{
     AuthSession, CallbackTarget, ClientConfig, CookieRecord, DomainResource, ErrorCode, IpResource,
     L3Tunnel, PasswordLoginInput, ProtocolKind, ProxyService, ProxyServiceConfig,
     ProxyServiceEvent, ProxyServiceStats, ProxyServiceStatus, ResourceSnapshot, RouteDecision,
-    RouteHit, SessionMaterial, SmsLoginInput, TcpTunnel, UdpTunnel, log_file_path, log_write,
-    parse_resource_bytes, set_log_directory, set_verbose_logging, verbose_logging_enabled,
+    RouteHit, SessionMaterial, SmsLoginInput, TcpTunnel, UdpTunnel, io_runtime, log_file_path,
+    log_write, parse_resource_bytes, set_log_directory, set_verbose_logging,
+    verbose_logging_enabled,
 };
 
 mod ffi;

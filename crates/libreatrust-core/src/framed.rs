@@ -1,8 +1,8 @@
-//! Incremental input for the TCP and L3 workers. Only the owning I/O thread
+//! Incremental input for the TCP and L3 workers. Only the owning I/O task
 //! touches the TLS stream. Reads never wait on a missing frame suffix.
 use crate::error::{AtrError, AtrResult};
 use rustls::{ClientConnection, StreamOwned};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,7 @@ impl Frames {
             .transpose()
     }
 
-    fn next(&mut self, reader: &mut impl Read) -> AtrResult<Option<&[u8]>> {
+    pub fn next(&mut self, reader: &mut impl Read) -> AtrResult<Option<&[u8]>> {
         loop {
             self.remaining()?;
             let available = &self.bytes[self.start..];
@@ -107,33 +107,6 @@ impl Frames {
                 Err(e) => return Err(e.into()),
             }
         }
-    }
-
-    // A full batch must be revisited without waiting for another edge: rustls
-    // can already hold decrypted frames when the kernel socket is empty.
-    pub fn drain(
-        &mut self,
-        stream: &mut TlsStream,
-        limit: usize,
-        mut consume: impl FnMut(&[u8]) -> AtrResult<bool>,
-    ) -> AtrResult<bool> {
-        stream.sock.set_nonblocking(true)?;
-        let result = (|| {
-            for _ in 0..limit {
-                let Some(frame) = self.next(stream)? else {
-                    return Ok(false);
-                };
-                if !consume(frame)? {
-                    break;
-                }
-            }
-            Ok(true)
-        })();
-        stream.sock.set_nonblocking(false)?;
-        if stream.conn.wants_write() {
-            stream.flush()?;
-        }
-        result
     }
 }
 

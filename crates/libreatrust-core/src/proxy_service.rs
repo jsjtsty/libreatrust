@@ -3,11 +3,12 @@ use crate::error::{AtrError, AtrResult};
 use crate::transport::{L3Tunnel, TcpTunnel, connect_tcp_any};
 use crate::types::RouteDecision;
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream as Socket;
+
 use std::time::{Duration, Instant};
 
 const READ_BUF_SIZE: usize = 64 * 1024;
@@ -84,33 +85,6 @@ impl std::fmt::Debug for EventListenerSlot {
     }
 }
 
-// Keep both directions interruptible even after the client has sent FIN.
-#[derive(Debug)]
-struct RelaySockets(Mutex<Option<Vec<TcpStream>>>);
-
-impl RelaySockets {
-    fn new(client: &TcpStream) -> std::io::Result<Self> {
-        Ok(Self(Mutex::new(Some(vec![client.try_clone()?]))))
-    }
-
-    fn attach(&self, remote: &TcpStream) -> AtrResult<()> {
-        let mut guard = self.0.lock().unwrap();
-        let sockets = guard
-            .as_mut()
-            .ok_or_else(|| AtrError::InvalidState("proxy stopped".into()))?;
-        sockets.push(remote.try_clone()?);
-        Ok(())
-    }
-
-    fn stop(&self) {
-        if let Some(sockets) = self.0.lock().unwrap().take() {
-            for socket in sockets {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct ProxyService {
     endpoint: SocketAddr,
@@ -122,9 +96,8 @@ pub struct ProxyService {
     last_error: Arc<Mutex<Option<String>>>,
     last_event: Arc<Mutex<Option<ProxyServiceEvent>>>,
     event_listener: EventListenerSlot,
-    worker: Mutex<Option<thread::JoinHandle<()>>>,
-    connections: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
-    active_sockets: Arc<Mutex<HashMap<u64, Arc<RelaySockets>>>>,
+    cancel: Arc<tokio::sync::Notify>,
+    done: flume::Receiver<()>,
     keepalive_l3: Mutex<Option<L3Tunnel>>,
 }
 
@@ -151,8 +124,14 @@ impl ProxyService {
         let last_error = Arc::new(Mutex::new(None));
         let last_event = Arc::new(Mutex::new(None));
         let event_listener = EventListenerSlot::default();
-        let connections = Arc::new(Mutex::new(Vec::new()));
-        let active_sockets = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = crate::io_runtime()?;
+        listener.set_nonblocking(true)?;
+        let listener = {
+            let _enter = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)?
+        };
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (finished, done) = flume::bounded(1);
         let keepalive_l3 = match client.open_l3_tunnel() {
             Ok(tunnel) => {
                 crate::log::diag_log!("[libreatrust][proxy] dedicated L3 keepalive tunnel started");
@@ -166,37 +145,20 @@ impl ProxyService {
             }
         };
 
-        let worker_stop = stop.clone();
-        let worker_active = active_connections.clone();
-        let worker_total = total_connections.clone();
-        let worker_upload = managed_upload_bytes.clone();
-        let worker_download = managed_download_bytes.clone();
-        let worker_error = last_error.clone();
-        let worker_event = last_event.clone();
-        let worker_listener = event_listener.clone();
-        let worker_connections = connections.clone();
-        let worker_sockets = active_sockets.clone();
-        let worker = thread::Builder::new()
-            .name("libreatrust-proxy-listener".into())
-            .spawn(move || {
-                run_listener(
-                    listener,
-                    client,
-                    config,
-                    worker_stop,
-                    worker_active,
-                    worker_total,
-                    worker_upload,
-                    worker_download,
-                    worker_error,
-                    worker_event,
-                    worker_listener,
-                    worker_connections,
-                    worker_sockets,
-                )
-            })
-            .map_err(|err| AtrError::Internal(format!("failed to start proxy listener: {err}")))?;
-
+        runtime.spawn(run_listener(
+            listener,
+            client,
+            config,
+            cancel.clone(),
+            active_connections.clone(),
+            total_connections.clone(),
+            managed_upload_bytes.clone(),
+            managed_download_bytes.clone(),
+            last_error.clone(),
+            last_event.clone(),
+            event_listener.clone(),
+            finished,
+        ));
         Ok(Self {
             endpoint,
             stop,
@@ -207,26 +169,16 @@ impl ProxyService {
             last_error,
             last_event,
             event_listener,
-            worker: Mutex::new(Some(worker)),
-            connections,
-            active_sockets,
+            cancel,
+            done,
             keepalive_l3: Mutex::new(keepalive_l3),
         })
     }
 
     pub fn stop(&self) -> AtrResult<()> {
         self.stop.store(true, Ordering::SeqCst);
-        for sockets in self.active_sockets.lock().unwrap().values() {
-            sockets.stop();
-        }
-        let _ = TcpStream::connect_timeout(&self.endpoint, Duration::from_millis(100));
-        if let Some(worker) = self.worker.lock().unwrap().take() {
-            let _ = worker.join();
-        }
-        let connections = std::mem::take(&mut *self.connections.lock().unwrap());
-        for connection in connections {
-            let _ = connection.join();
-        }
+        self.cancel.notify_one();
+        let _ = self.done.recv();
         if let Some(tunnel) = self.keepalive_l3.lock().unwrap().take() {
             let _ = tunnel.close();
             crate::log::diag_log!("[libreatrust][proxy] dedicated L3 keepalive tunnel stopped");
@@ -292,88 +244,49 @@ pub enum ProxyServiceEvent {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_listener(
-    listener: TcpListener,
+async fn run_listener(
+    listener: tokio::net::TcpListener,
     client: AtrClient,
     config: ProxyServiceConfig,
-    stop: Arc<AtomicBool>,
-    active_connections: Arc<AtomicU64>,
-    total_connections: Arc<AtomicU64>,
-    managed_upload_bytes: Arc<AtomicU64>,
-    managed_download_bytes: Arc<AtomicU64>,
+    cancel: Arc<tokio::sync::Notify>,
+    active: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     last_event: Arc<Mutex<Option<ProxyServiceEvent>>>,
-    event_listener: EventListenerSlot,
-    connections: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
-    active_sockets: Arc<Mutex<HashMap<u64, Arc<RelaySockets>>>>,
+    events: EventListenerSlot,
+    finished: flume::Sender<()>,
 ) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = cancel.notified() => break,
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                active.fetch_sub(1, Ordering::Relaxed);
+                if let Ok(Err(err)) = result {
+                    record_proxy_error(&last_error, &last_event, &events, err);
                 }
-                let client = client.clone();
-                let config = config.clone();
-                let active = active_connections.clone();
-                let error_slot = last_error.clone();
-                let event_slot = last_event.clone();
-                let listener_slot = event_listener.clone();
-                let socket_map = active_sockets.clone();
-                let upload = managed_upload_bytes.clone();
-                let download = managed_download_bytes.clone();
-                let connection_id = total_connections.fetch_add(1, Ordering::Relaxed) + 1;
-                let Ok(sockets) = RelaySockets::new(&stream).map(Arc::new) else {
-                    continue;
-                };
-                {
-                    let mut map = active_sockets.lock().unwrap();
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    map.insert(connection_id, sockets.clone());
+            },
+            accepted = listener.accept() => match accepted {
+                Ok((socket, _)) => {
+                    total.fetch_add(1, Ordering::Relaxed);
+                    active.fetch_add(1, Ordering::Relaxed);
+                    tasks.spawn(handle_connection(
+                        socket, client.clone(), config.clone(), upload.clone(), download.clone(),
+                    ));
                 }
-                active.fetch_add(1, Ordering::Relaxed);
-                let worker_active = active.clone();
-                let connection = thread::Builder::new()
-                    .name("libreatrust-proxy-conn".into())
-                    .spawn(move || {
-                        if let Err(err) =
-                            handle_connection(stream, client, config, upload, download, &sockets)
-                        {
-                            crate::log::diag_log!("[libreatrust][proxy] connection failed: {err}");
-                            record_proxy_error(&error_slot, &event_slot, &listener_slot, err);
-                        }
-                        socket_map.lock().unwrap().remove(&connection_id);
-                        worker_active.fetch_sub(1, Ordering::Relaxed);
-                    });
-                if let Ok(connection) = connection {
-                    let mut connections = connections.lock().unwrap();
-                    // Drop handles whose threads already exited so this list
-                    // does not grow with the total connection count.
-                    if connections.len() >= 256 {
-                        connections.retain(|handle| !handle.is_finished());
-                    }
-                    connections.push(connection);
-                } else {
-                    active_sockets.lock().unwrap().remove(&connection_id);
-                    active.fetch_sub(1, Ordering::Relaxed);
+                Err(err) => {
+                    record_proxy_error(&last_error, &last_event, &events, err.into());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                record_proxy_error(
-                    &last_error,
-                    &last_event,
-                    &event_listener,
-                    AtrError::from(err),
-                );
             }
         }
     }
+    drop(listener);
+    tasks.shutdown().await;
+    active.store(0, Ordering::Release);
+    drop(finished);
 }
 
 fn record_proxy_error(
@@ -382,6 +295,7 @@ fn record_proxy_error(
     listener: &EventListenerSlot,
     err: AtrError,
 ) {
+    crate::log::diag_log!("[libreatrust][proxy] connection failed: {err}");
     let message = err.to_string();
     *last_error.lock().unwrap() = Some(message.clone());
     let event = if is_session_invalidated_error(&message) {
@@ -400,74 +314,70 @@ fn is_session_invalidated_error(message: &str) -> bool {
         || message.contains("unauthorized")
 }
 
-fn handle_connection(
-    mut client_stream: TcpStream,
+async fn handle_connection(
+    mut client_stream: Socket,
     client: AtrClient,
     config: ProxyServiceConfig,
     managed_upload_bytes: Arc<AtomicU64>,
     managed_download_bytes: Arc<AtomicU64>,
-    sockets: &RelaySockets,
 ) -> AtrResult<()> {
     client_stream.set_nodelay(true)?;
-    if config.idle_timeout_ms > 0 {
-        let timeout = Some(Duration::from_millis(config.idle_timeout_ms));
-        client_stream.set_read_timeout(timeout)?;
-        client_stream.set_write_timeout(timeout)?;
-    }
-
-    let first = read_some(&mut client_stream)?;
+    let first = read_some(&mut client_stream, config.idle_timeout_ms).await?;
     if first.is_empty() {
         return Ok(());
     }
 
     match first[0] {
-        0x05 if config.enable_socks5 => handle_socks5(
-            client_stream,
-            first,
-            client,
-            config,
-            managed_upload_bytes,
-            managed_download_bytes,
-            sockets,
-        ),
-        _ if config.enable_http => handle_http(
-            client_stream,
-            first,
-            client,
-            config,
-            managed_upload_bytes,
-            managed_download_bytes,
-            sockets,
-        ),
+        0x05 if config.enable_socks5 => {
+            handle_socks5(
+                client_stream,
+                first,
+                client,
+                config,
+                managed_upload_bytes,
+                managed_download_bytes,
+            )
+            .await
+        }
+        _ if config.enable_http => {
+            handle_http(
+                client_stream,
+                first,
+                client,
+                config,
+                managed_upload_bytes,
+                managed_download_bytes,
+            )
+            .await
+        }
         _ => Err(AtrError::InvalidArgument(
             "unsupported proxy protocol".into(),
         )),
     }
 }
 
-fn handle_socks5(
-    mut client_stream: TcpStream,
+async fn handle_socks5(
+    mut client_stream: Socket,
     mut buffer: Vec<u8>,
     client: AtrClient,
     config: ProxyServiceConfig,
     managed_upload_bytes: Arc<AtomicU64>,
     managed_download_bytes: Arc<AtomicU64>,
-    sockets: &RelaySockets,
 ) -> AtrResult<()> {
     while parse_socks5_greeting(&buffer)?.is_none() {
-        append_read(&mut client_stream, &mut buffer)?;
+        append_read(&mut client_stream, &mut buffer, config.idle_timeout_ms).await?;
         if buffer.len() > MAX_HEADER_SIZE {
             return Err(AtrError::InvalidArgument(
                 "socks5 greeting too large".into(),
             ));
         }
     }
-    client_stream.write_all(&[0x05, 0x00])?;
-    client_stream.flush()?;
+    client_stream.write_all(&[0x05, 0x00]).await?;
+    client_stream.flush().await?;
 
     buffer.clear();
     let request = loop {
-        append_read(&mut client_stream, &mut buffer)?;
+        append_read(&mut client_stream, &mut buffer, config.idle_timeout_ms).await?;
         if let Some(request) = parse_socks5_connect(&buffer)? {
             break request;
         }
@@ -482,12 +392,12 @@ fn handle_socks5(
         request.port,
         request.leftover.len()
     );
-    match open_proxy_target(&client, &request.host, request.port, &config, sockets) {
-        Ok(remote) => {
-            client_stream.write_all(&socks5_reply(0x00))?;
-            client_stream.flush()?;
+    match open_proxy_target(&client, &request.host, request.port, &config).await {
+        Ok(mut remote) => {
+            client_stream.write_all(&socks5_reply(0x00)).await?;
+            client_stream.flush().await?;
             if !request.leftover.is_empty() {
-                remote.write_all(&request.leftover)?;
+                remote.write_all(&request.leftover).await?;
                 if matches!(remote, ProxyRemote::Managed(_)) {
                     managed_upload_bytes
                         .fetch_add(request.leftover.len() as u64, Ordering::Relaxed);
@@ -498,27 +408,28 @@ fn handle_socks5(
                 remote,
                 managed_upload_bytes,
                 managed_download_bytes,
+                config.idle_timeout_ms,
             )
+            .await
         }
         Err(err) => {
-            let _ = client_stream.write_all(&socks5_reply(0x01));
-            let _ = client_stream.flush();
+            let _ = client_stream.write_all(&socks5_reply(0x01)).await;
+            let _ = client_stream.flush().await;
             Err(err)
         }
     }
 }
 
-fn handle_http(
-    mut client_stream: TcpStream,
+async fn handle_http(
+    mut client_stream: Socket,
     mut buffer: Vec<u8>,
     client: AtrClient,
     config: ProxyServiceConfig,
     managed_upload_bytes: Arc<AtomicU64>,
     managed_download_bytes: Arc<AtomicU64>,
-    sockets: &RelaySockets,
 ) -> AtrResult<()> {
     while find_header_end(&buffer).is_none() {
-        append_read(&mut client_stream, &mut buffer)?;
+        append_read(&mut client_stream, &mut buffer, config.idle_timeout_ms).await?;
         if buffer.len() > MAX_HEADER_SIZE {
             return Err(AtrError::InvalidArgument(
                 "http proxy header too large".into(),
@@ -530,14 +441,16 @@ fn handle_http(
     if request.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(&request.target, 443)?;
         crate::log::diag_log!("[libreatrust][proxy] http CONNECT target={host}:{port}");
-        match open_proxy_target(&client, &host, port, &config, sockets) {
-            Ok(remote) => {
-                client_stream.write_all(
-                    b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: NulConnect\r\n\r\n",
-                )?;
-                client_stream.flush()?;
+        match open_proxy_target(&client, &host, port, &config).await {
+            Ok(mut remote) => {
+                client_stream
+                    .write_all(
+                        b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: NulConnect\r\n\r\n",
+                    )
+                    .await?;
+                client_stream.flush().await?;
                 if !request.body.is_empty() {
-                    remote.write_all(&request.body)?;
+                    remote.write_all(&request.body).await?;
                     if matches!(remote, ProxyRemote::Managed(_)) {
                         managed_upload_bytes
                             .fetch_add(request.body.len() as u64, Ordering::Relaxed);
@@ -548,52 +461,56 @@ fn handle_http(
                     remote,
                     managed_upload_bytes,
                     managed_download_bytes,
+                    config.idle_timeout_ms,
                 )
+                .await
             }
             Err(err) => {
                 let _ = client_stream.write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                );
-                let _ = client_stream.flush();
+                ).await;
+                let _ = client_stream.flush().await;
                 Err(err)
             }
         }
     } else if request.target.starts_with('/') {
-        serve_local_http_request(client_stream, &request, &client, &config)
+        serve_local_http_request(client_stream, &request, &client, &config).await
     } else {
         let (host, port, rewritten) = rewrite_http_proxy_request(request)?;
         crate::log::diag_log!(
             "[libreatrust][proxy] http request target={host}:{port} rewritten={}B",
             rewritten.len()
         );
-        let remote = match open_proxy_target(&client, &host, port, &config, sockets) {
+        let mut remote = match open_proxy_target(&client, &host, port, &config).await {
             Ok(remote) => remote,
             Err(err) => {
                 let _ = client_stream.write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                );
-                let _ = client_stream.flush();
+                ).await;
+                let _ = client_stream.flush().await;
                 return Err(err);
             }
         };
-        remote.write_all(&rewritten)?;
+        remote.write_all(&rewritten).await?;
         if matches!(remote, ProxyRemote::Managed(_)) {
             managed_upload_bytes.fetch_add(rewritten.len() as u64, Ordering::Relaxed);
         }
-        remote.flush()?;
+
         relay(
             client_stream,
             remote,
             managed_upload_bytes,
             managed_download_bytes,
+            config.idle_timeout_ms,
         )
+        .await
     }
 }
 
 /// Answers requests addressed to the proxy itself (origin-form targets).
 /// Only the PAC file is served; anything else is rejected.
-fn serve_local_http_request(
-    mut client_stream: TcpStream,
+async fn serve_local_http_request(
+    mut client_stream: Socket,
     request: &HttpProxyRequest,
     client: &AtrClient,
     config: &ProxyServiceConfig,
@@ -637,18 +554,37 @@ fn serve_local_http_request(
     } else {
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
     };
-    client_stream.write_all(&response)?;
-    client_stream.flush()?;
-    let _ = client_stream.shutdown(Shutdown::Both);
+    client_stream.write_all(&response).await?;
+    client_stream.flush().await?;
+    let _ = client_stream.shutdown().await;
     Ok(())
 }
 
-fn open_proxy_target(
+async fn open_proxy_target(
     client: &AtrClient,
     host: &str,
     port: u16,
     config: &ProxyServiceConfig,
-    sockets: &RelaySockets,
+) -> AtrResult<ProxyRemote> {
+    let client = client.clone();
+    let host = host.to_owned();
+    let config = config.clone();
+    // Resolution and interface-bound connect are blocking platform APIs.
+    // Dropping the request cancels any connect still queued in the pool.
+    let mut pending = tokio::task::JoinSet::new();
+    pending.spawn_blocking(move || connect_target(&client, &host, port, &config));
+    pending
+        .join_next()
+        .await
+        .ok_or_else(|| AtrError::Internal("missing connect task".into()))?
+        .map_err(|err| AtrError::Internal(err.to_string()))?
+}
+
+fn connect_target(
+    client: &AtrClient,
+    host: &str,
+    port: u16,
+    config: &ProxyServiceConfig,
 ) -> AtrResult<ProxyRemote> {
     let route = resolved_tcp_route(client, host, port)?;
     match route.decision {
@@ -674,8 +610,8 @@ fn open_proxy_target(
                 client.client_config(),
             )?;
             stream.set_nodelay(true)?;
-            sockets.attach(&stream)?;
-            Ok(ProxyRemote::Direct(stream))
+            stream.set_nonblocking(true)?;
+            Ok(ProxyRemote::Direct(Socket::from_std(stream)?))
         }
     }
 }
@@ -758,142 +694,31 @@ fn resolve_ipv4_addresses(host: &str) -> Vec<String> {
 }
 
 enum ProxyRemote {
-    Direct(TcpStream),
+    Direct(Socket),
     Managed(TcpTunnel),
 }
-
 impl ProxyRemote {
-    fn write_all(&self, data: &[u8]) -> AtrResult<()> {
+    async fn write_all(&mut self, data: &[u8]) -> AtrResult<()> {
         match self {
-            Self::Direct(stream) => {
-                let mut stream = stream.try_clone()?;
-                stream.write_all(data)?;
-                Ok(())
-            }
+            Self::Direct(stream) => stream.write_all(data).await?,
             Self::Managed(tunnel) => {
-                tunnel.write(data)?;
-                Ok(())
+                tunnel.send_chunk(data.to_vec()).await?;
             }
         }
-    }
-
-    fn flush(&self) -> AtrResult<()> {
-        match self {
-            Self::Direct(stream) => {
-                let mut stream = stream.try_clone()?;
-                stream.flush()?;
-                Ok(())
-            }
-            Self::Managed(_) => Ok(()),
-        }
+        Ok(())
     }
 }
 
-fn relay(
-    client_stream: TcpStream,
-    remote: ProxyRemote,
-    managed_upload_bytes: Arc<AtomicU64>,
-    managed_download_bytes: Arc<AtomicU64>,
-) -> AtrResult<()> {
-    let mut client_reader = client_stream.try_clone()?;
-    let mut client_writer = client_stream;
-    match remote {
-        ProxyRemote::Direct(remote_stream) => {
-            let mut remote_reader = remote_stream.try_clone()?;
-            let mut remote_writer = remote_stream;
-            let upstream = thread::spawn(move || {
-                let result = copy_tcp_to_tcp(&mut client_reader, &mut remote_writer);
-                if let Err(err) = &result {
-                    crate::log::diag_log!(
-                        "[libreatrust][proxy] relay direct client->remote failed: {err}"
-                    );
-                }
-                // EOF only closes the request direction. Service shutdown
-                // explicitly interrupts both sockets via RelaySockets.
-                let _ = remote_writer.shutdown(if result.is_ok() {
-                    Shutdown::Write
-                } else {
-                    Shutdown::Both
-                });
-                let _ = client_reader.shutdown(Shutdown::Read);
-                result
-            });
-            let down = {
-                let result = copy_tcp_to_tcp(&mut remote_reader, &mut client_writer);
-                if let Err(err) = &result {
-                    crate::log::diag_log!(
-                        "[libreatrust][proxy] relay direct remote->client failed: {err}"
-                    );
-                }
-                if result.is_err() {
-                    let _ = client_writer.shutdown(Shutdown::Both);
-                    let _ = remote_reader.shutdown(Shutdown::Both);
-                } else {
-                    let _ = client_writer.shutdown(Shutdown::Write);
-                    let _ = remote_reader.shutdown(Shutdown::Read);
-                }
-                result
-            };
-            let up = upstream.join().unwrap_or_else(|_| {
-                Err(AtrError::Internal("client-to-remote relay panicked".into()))
-            });
-            up.and(down)
-        }
-        ProxyRemote::Managed(tunnel) => {
-            let tunnel = Arc::new(tunnel);
-            let tunnel_writer = tunnel.clone();
-            let tunnel_shutdown = tunnel.clone();
-            let upstream = thread::spawn(move || {
-                let result = copy_tcp_to_tunnel(
-                    &mut client_reader,
-                    tunnel_writer.as_ref(),
-                    managed_upload_bytes.as_ref(),
-                );
-                if let Err(err) = &result {
-                    crate::log::diag_log!(
-                        "[libreatrust][proxy] relay managed client->tunnel failed: {err}"
-                    );
-                }
-                let _ = tunnel_writer.close();
-                result
-            });
-            let down = {
-                let result = copy_tunnel_to_tcp(
-                    tunnel.as_ref(),
-                    &mut client_writer,
-                    managed_download_bytes.as_ref(),
-                );
-                if let Err(err) = &result {
-                    crate::log::diag_log!(
-                        "[libreatrust][proxy] relay managed tunnel->client failed: {err}"
-                    );
-                }
-                let _ = client_writer.shutdown(Shutdown::Both);
-                let _ = tunnel_shutdown.close();
-                result
-            };
-            let up = upstream.join().unwrap_or_else(|_| {
-                Err(AtrError::Internal("client-to-tunnel relay panicked".into()))
-            });
-            up.and(down)
-        }
+async fn timed<T>(
+    ms: u64,
+    f: impl std::future::Future<Output = std::io::Result<T>>,
+) -> AtrResult<T> {
+    if ms == 0 {
+        return Ok(f.await?);
     }
-}
-
-fn copy_tcp_to_tcp(reader: &mut TcpStream, writer: &mut TcpStream) -> AtrResult<()> {
-    let mut buf = vec![0u8; READ_BUF_SIZE];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => {
-                let _ = writer.shutdown(Shutdown::Write);
-                return Ok(());
-            }
-            Ok(n) => n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(AtrError::from(err)),
-        };
-        writer.write_all(&buf[..n])?;
-    }
+    Ok(tokio::time::timeout(Duration::from_millis(ms), f)
+        .await
+        .map_err(|_| AtrError::NetworkFailed("proxy idle timeout".into()))??)
 }
 
 // Chunks smaller than this look like interactive traffic (keystrokes, small
@@ -904,66 +729,6 @@ const INTERACTIVE_CHUNK_BYTES: usize = 512;
 // explained by normal idle time between keystrokes; log it so a stall shows
 // up in the diagnostics log even without a debugger attached.
 const RELAY_STALL_LOG_THRESHOLD: Duration = Duration::from_millis(80);
-
-fn copy_tcp_to_tunnel(
-    reader: &mut TcpStream,
-    tunnel: &TcpTunnel,
-    byte_counter: &AtomicU64,
-) -> AtrResult<()> {
-    let mut buf = vec![0u8; READ_BUF_SIZE];
-    let mut last_chunk_at: Option<Instant> = None;
-    loop {
-        let read_start = Instant::now();
-        let n = match reader.read(&mut buf) {
-            Ok(0) => {
-                let _ = tunnel.close();
-                return Ok(());
-            }
-            Ok(n) => n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(AtrError::from(err)),
-        };
-        log_relay_gap("client->tunnel", n, &mut last_chunk_at);
-        let write_start = Instant::now();
-        let written = tunnel.write(&buf[..n])?;
-        if n <= INTERACTIVE_CHUNK_BYTES {
-            crate::log::diag_log!(
-                "[libreatrust][proxy][relay] client->tunnel bytes={n} wait_for_read_ms={} tunnel_write_ms={}",
-                write_start.duration_since(read_start).as_millis(),
-                write_start.elapsed().as_millis()
-            );
-        }
-        byte_counter.fetch_add(written as u64, Ordering::Relaxed);
-    }
-}
-
-fn copy_tunnel_to_tcp(
-    tunnel: &TcpTunnel,
-    writer: &mut TcpStream,
-    byte_counter: &AtomicU64,
-) -> AtrResult<()> {
-    let mut buf = vec![0u8; READ_BUF_SIZE];
-    let mut last_chunk_at: Option<Instant> = None;
-    loop {
-        let read_start = Instant::now();
-        let n = tunnel.read(&mut buf)?;
-        if n == 0 {
-            let _ = writer.shutdown(Shutdown::Write);
-            return Ok(());
-        }
-        log_relay_gap("tunnel->client", n, &mut last_chunk_at);
-        let write_start = Instant::now();
-        writer.write_all(&buf[..n])?;
-        if n <= INTERACTIVE_CHUNK_BYTES {
-            crate::log::diag_log!(
-                "[libreatrust][proxy][relay] tunnel->client bytes={n} wait_for_read_ms={} client_write_ms={}",
-                write_start.duration_since(read_start).as_millis(),
-                write_start.elapsed().as_millis()
-            );
-        }
-        byte_counter.fetch_add(n as u64, Ordering::Relaxed);
-    }
-}
 
 /// Logs when the gap since the previous chunk in this direction exceeds
 /// [`RELAY_STALL_LOG_THRESHOLD`], since that is what shows up as a visible
@@ -983,15 +748,83 @@ fn log_relay_gap(direction: &str, bytes: usize, last_chunk_at: &mut Option<Insta
     }
 }
 
-fn read_some(stream: &mut TcpStream) -> AtrResult<Vec<u8>> {
-    let mut buf = vec![0u8; READ_BUF_SIZE];
-    let n = stream.read(&mut buf)?;
+async fn relay(
+    mut client: Socket,
+    remote: ProxyRemote,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
+    idle: u64,
+) -> AtrResult<()> {
+    let (mut reader, mut writer) = client.split();
+    match remote {
+        ProxyRemote::Direct(mut stream) => {
+            let (mut upstream, mut downstream) = stream.split();
+            let up = async {
+                let mut buf = vec![0; READ_BUF_SIZE];
+                loop {
+                    let n = timed(idle, reader.read(&mut buf)).await?;
+                    if n == 0 {
+                        downstream.shutdown().await?;
+                        return Ok::<_, AtrError>(());
+                    }
+                    timed(idle, downstream.write_all(&buf[..n])).await?;
+                }
+            };
+            let down = async {
+                let mut buf = vec![0; READ_BUF_SIZE];
+                loop {
+                    let n = timed(idle, upstream.read(&mut buf)).await?;
+                    if n == 0 {
+                        writer.shutdown().await?;
+                        return Ok::<_, AtrError>(());
+                    }
+                    timed(idle, writer.write_all(&buf[..n])).await?;
+                }
+            };
+            tokio::try_join!(up, down)?;
+            Ok(())
+        }
+        ProxyRemote::Managed(tunnel) => {
+            let up = async {
+                let mut last = None;
+                let mut buf = vec![0; READ_BUF_SIZE];
+                loop {
+                    let n = timed(idle, reader.read(&mut buf)).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    if n <= INTERACTIVE_CHUNK_BYTES {
+                        log_relay_gap("client->tunnel", n, &mut last);
+                    }
+                    let sent = tunnel.send_chunk(buf[..n].to_vec()).await?;
+                    upload.fetch_add(sent as u64, Ordering::Relaxed);
+                }
+            };
+            let down = async {
+                let mut last = None;
+                while let Some(data) = tunnel.recv_chunk().await? {
+                    if data.len() <= INTERACTIVE_CHUNK_BYTES {
+                        log_relay_gap("tunnel->client", data.len(), &mut last);
+                    }
+                    timed(idle, writer.write_all(&data)).await?;
+                    download.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+                writer.shutdown().await?;
+                Ok(())
+            };
+            tokio::select! {r=up=>r,r=down=>r}
+        }
+    }
+}
+
+async fn read_some(stream: &mut Socket, idle: u64) -> AtrResult<Vec<u8>> {
+    let mut buf = vec![0; 4096];
+    let n = timed(idle, stream.read(&mut buf)).await?;
     buf.truncate(n);
     Ok(buf)
 }
-
-fn append_read(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> AtrResult<()> {
-    let data = read_some(stream)?;
+async fn append_read(stream: &mut Socket, buffer: &mut Vec<u8>, idle: u64) -> AtrResult<()> {
+    let data = read_some(stream, idle).await?;
     if data.is_empty() {
         return Err(AtrError::NetworkFailed("connection closed".into()));
     }
@@ -1229,8 +1062,9 @@ mod tests {
     use crate::resource::{DomainResource, ResourceSnapshot};
     use crate::types::ClientConfig;
     use std::io::{Read, Write};
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv6Addr, Shutdown, TcpStream};
     use std::sync::mpsc;
+    use std::thread;
 
     #[test]
     fn event_listener_receives_events_until_cleared() {
@@ -1283,60 +1117,74 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    fn connected_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        (client, server)
+    #[test]
+    fn stalled_clients_do_not_block_proxy_work_or_stop() {
+        let service = start_test_proxy(ProxyServiceConfig {
+            listen_port: 0,
+            ..Default::default()
+        });
+        let clients: Vec<_> = (0..96)
+            .map(|_| {
+                let mut stream = TcpStream::connect(service.endpoint()).unwrap();
+                stream.write_all(b"CONNECT ").unwrap();
+                stream
+            })
+            .collect();
+        let mut probe = TcpStream::connect(service.endpoint()).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        probe.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = String::new();
+        probe.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"));
+        assert!(service.stats().active_connections >= clients.len() as u64);
+        let start = Instant::now();
+        service.stop().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(service.stats().active_connections, 0);
+    }
+
+    fn direct_pair() -> (ProxyService, TcpStream, TcpStream) {
+        let service = start_test_proxy(ProxyServiceConfig {
+            listen_port: 0,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut browser = TcpStream::connect(service.endpoint()).unwrap();
+        browser
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            browser,
+            "CONNECT {} HTTP/1.1\r\n\r\n",
+            listener.local_addr().unwrap()
+        )
+        .unwrap();
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            browser.read_exact(&mut b).unwrap();
+            reply.push(b[0]);
+        }
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        (service, browser, peer)
     }
 
     #[test]
     fn direct_relay_stops_when_service_is_stopped() {
-        let (browser, proxy_client) = connected_pair();
-        let sockets = super::RelaySockets::new(&proxy_client).unwrap();
-        let (proxy_remote, remote_peer) = connected_pair();
-        sockets.attach(&proxy_remote).unwrap();
-        let (done_tx, done_rx) = mpsc::channel();
-
-        let worker = thread::spawn(move || {
-            let result = relay(
-                proxy_client,
-                ProxyRemote::Direct(proxy_remote),
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-            );
-            let _ = done_tx.send(result);
-        });
-
-        // Keep both peers alive, just as a browser and an HTTP keep-alive
-        // server would. Proxy shutdown must still wake both relay directions.
-        let _browser = browser;
-        let _remote_peer = remote_peer;
-        sockets.stop();
-        assert!(sockets.attach(&_remote_peer).is_err());
-
-        let result = done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("direct relay did not stop after client shutdown");
-        assert!(result.is_ok());
-        worker.join().unwrap();
+        let (service, mut browser, mut peer) = direct_pair();
+        service.stop().unwrap();
+        assert_eq!(browser.read(&mut [0]).unwrap(), 0);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(service.stats().active_connections, 0);
     }
 
     #[test]
     fn direct_relay_preserves_response_after_request_fin() {
-        let (mut browser, proxy_client) = connected_pair();
-        let (proxy_remote, mut peer) = connected_pair();
-        thread::spawn(move || {
-            let _ = relay(
-                proxy_client,
-                ProxyRemote::Direct(proxy_remote),
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-            );
-        });
-        browser
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        let (_service, mut browser, mut peer) = direct_pair();
         browser.write_all(b"request").unwrap();
         browser.shutdown(Shutdown::Write).unwrap();
         let mut req = Vec::new();
@@ -1348,6 +1196,7 @@ mod tests {
         browser.read_to_end(&mut resp).unwrap();
         assert_eq!(resp, b"reply");
     }
+
     fn test_client() -> AtrClient {
         AtrClient::new(ClientConfig {
             server_host: "127.0.0.1".into(),
