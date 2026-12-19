@@ -1,16 +1,18 @@
 use crate::error::{AtrError, AtrResult};
-use crate::resource::{ResourceSnapshot, domain_managed, ip_managed_for_tcp, route};
+use crate::resource::{Ipv4Routes, ResourceSnapshot, domain_managed, ip_managed_for_tcp, route};
 use crate::sign::calc_request_sig;
 use crate::types::{ClientConfig, CookieRecord, ProtocolKind, RouteDecision, SessionMaterial};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct AtrClient {
     config: ClientConfig,
-    session: Option<SessionMaterial>,
-    resource: Option<ResourceSnapshot>,
-    resource_bytes: Option<Vec<u8>>,
+    routes: Arc<Ipv4Routes>,
+    session: Option<Arc<SessionMaterial>>,
+    resource: Option<Arc<ResourceSnapshot>>,
+    resource_bytes: Option<Arc<[u8]>>,
 }
 
 impl AtrClient {
@@ -23,6 +25,7 @@ impl AtrClient {
         }
         Ok(Self {
             config,
+            routes: Arc::default(),
             session: None,
             resource: None,
             resource_bytes: None,
@@ -30,7 +33,7 @@ impl AtrClient {
     }
 
     pub fn set_session(&mut self, session: SessionMaterial) {
-        self.session = Some(session);
+        self.session = Some(Arc::new(session));
     }
 
     pub fn clear_session(&mut self) {
@@ -38,19 +41,20 @@ impl AtrClient {
     }
 
     pub fn session(&self) -> Option<&SessionMaterial> {
-        self.session.as_ref()
+        self.session.as_deref()
     }
 
     pub fn set_resource(&mut self, resource: ResourceSnapshot) {
-        self.resource = Some(resource);
+        self.routes = Arc::new(Ipv4Routes::new(&resource));
+        self.resource = Some(Arc::new(resource));
     }
 
     pub fn set_resource_bytes(&mut self, bytes: Vec<u8>) {
-        self.resource_bytes = Some(bytes);
+        self.resource_bytes = Some(bytes.into());
     }
 
     pub fn resource(&self) -> Option<&ResourceSnapshot> {
-        self.resource.as_ref()
+        self.resource.as_deref()
     }
 
     pub fn resource_bytes(&self) -> Option<&[u8]> {
@@ -94,7 +98,26 @@ impl AtrClient {
             .map(|(_, ip)| *ip)
     }
 
+    pub fn ipv4_resource(
+        &self,
+        ip: Ipv4Addr,
+        port: u16,
+        protocol: ProtocolKind,
+    ) -> Option<&crate::resource::IpResource> {
+        self.routes.lookup(self.resource()?, ip, port, protocol)
+    }
+
     fn route(&self, host: &str, port: u16, protocol: ProtocolKind) -> RouteDecision {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            return self
+                .ipv4_resource(ip, port, protocol)
+                .map_or(RouteDecision::Direct, |r| {
+                    RouteDecision::Managed(crate::types::RouteHit {
+                        app_id: r.app_id.clone(),
+                        node_group_id: r.node_group_id.clone(),
+                    })
+                });
+        }
         if let Some(resource) = self.resource.as_ref() {
             route(resource, host, port, protocol)
         } else {
@@ -194,5 +217,47 @@ mod tests {
         client.set_resource(snapshot);
         let decision = client.route_tcp("example.com", 443);
         assert!(matches!(decision, RouteDecision::Managed(_)));
+    }
+
+    #[test]
+    fn indexed_routes_preserve_priority_and_snapshot_isolation() {
+        let mut client = AtrClient::new(ClientConfig {
+            server_host: "svc".into(),
+            server_port: 443,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut snapshot = ResourceSnapshot::default();
+        snapshot
+            .node_groups
+            .insert("group".into(), vec!["10.0.0.7:443".into()]);
+        for (start, end) in [(5, 12), (0, 20), (3, 4), (11, 14)] {
+            snapshot.ip_resources.push(crate::resource::IpResource {
+                ip_min: Ipv4Addr::new(10, 0, 0, start),
+                ip_max: Ipv4Addr::new(10, 0, 0, end),
+                port_min: 80,
+                port_max: 443,
+                protocol: "tcp".into(),
+                app_id: start.to_string(),
+                node_group_id: "group".into(),
+            });
+        }
+        client.set_resource(snapshot.clone());
+        let old = client.clone();
+        assert!(std::ptr::eq(
+            old.resource().unwrap(),
+            client.resource().unwrap()
+        ));
+        client.set_resource(ResourceSnapshot::default());
+        for n in 0..=22 {
+            let host = format!("10.0.0.{n}");
+            for port in [22, 80, 443] {
+                assert_eq!(
+                    old.route_tcp(&host, port),
+                    route(&snapshot, &host, port, ProtocolKind::Tcp)
+                );
+                assert_eq!(client.route_tcp(&host, port), RouteDecision::Direct);
+            }
+        }
     }
 }

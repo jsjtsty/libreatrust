@@ -1,6 +1,7 @@
 mod auth;
 mod client;
 mod error;
+mod framed;
 mod log;
 mod pac;
 mod proxy_service;

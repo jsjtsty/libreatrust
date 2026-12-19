@@ -1,5 +1,6 @@
 use crate::client::AtrClient;
 use crate::error::{AtrError, AtrResult};
+use crate::framed::{Frames, TlsStream, Wire};
 use crate::sign::calc_request_sig;
 use crate::types::{ProtocolKind, RouteDecision};
 use rustls::SignatureScheme;
@@ -15,19 +16,21 @@ use std::env;
 #[cfg(target_family = "unix")]
 use std::ffi::CStr;
 use std::fmt;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(target_family = "unix")]
 use std::os::fd::FromRawFd;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct TcpTunnel {
+    queued: Arc<AtomicUsize>,
     incoming_rx: Mutex<mpsc::Receiver<AtrResult<Vec<u8>>>>,
-    write_tx: mpsc::Sender<TcpTunnelCommand>,
+    write_tx: mpsc::SyncSender<TcpTunnelCommand>,
     wake_tx: Mutex<TcpStream>,
     read_buf: Mutex<VecDeque<u8>>,
     closed: AtomicBool,
@@ -51,6 +54,12 @@ pub struct UdpTunnel {
     close_flag: Arc<AtomicBool>,
 }
 
+// Charge a minimum per message to bound queue metadata for tiny frames.
+// At most one extra 64 KiB frame can cross the byte high-water mark.
+const TCP_WINDOW: usize = 512 * 1024;
+const MIN_CHARGE: usize = 1024;
+const IO_BATCH: usize = 32;
+
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_RETRIES: u32 = 3;
@@ -62,7 +71,6 @@ const L3_PROTOCOL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 /// heartbeat replies).
 const L3_LIVENESS_TIMEOUT: Duration = Duration::from_secs(80);
 const L3_HEARTBEAT_REPLY_CMD: u8 = 0x95;
-const L3_READ_BATCH_FRAMES: usize = 32;
 
 impl TcpTunnel {
     pub fn connect(client: &AtrClient, host: &str, port: u16) -> AtrResult<Self> {
@@ -95,19 +103,24 @@ impl TcpTunnel {
         stream.sock.set_read_timeout(None)?;
         crate::log::diag_log!("[libreatrust][tcp] connect ready target={host}:{port}");
 
-        let (incoming_tx, incoming_rx) = mpsc::channel();
-        let (write_tx, write_rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let worker_queued = queued.clone();
+        let (incoming_tx, incoming_rx) = mpsc::sync_channel(TCP_WINDOW / MIN_CHARGE + 1);
+        let (write_tx, write_rx) = mpsc::sync_channel(IO_BATCH);
         let (wake_rx, wake_tx) = tcp_stream_pair()?;
         wake_rx.set_nonblocking(true)?;
         wake_tx.set_nonblocking(true)?;
         let worker = thread::Builder::new()
             .name("libreatrust-tcp-tunnel".into())
-            .spawn(move || run_tcp_tunnel_worker(stream, incoming_tx, write_rx, wake_rx))
+            .spawn(move || {
+                run_tcp_tunnel_worker(stream, incoming_tx, write_rx, wake_rx, worker_queued)
+            })
             .map_err(|err| {
                 AtrError::Internal(format!("failed to start tcp tunnel worker: {err}"))
             })?;
 
         Ok(Self {
+            queued,
             incoming_rx: Mutex::new(incoming_rx),
             write_tx,
             wake_tx: Mutex::new(wake_tx),
@@ -137,6 +150,10 @@ impl TcpTunnel {
             Ok(result) => result?,
             Err(_) => return Ok(0),
         };
+        let charge = data.len().max(MIN_CHARGE);
+        if self.queued.fetch_sub(charge, Ordering::AcqRel) >= TCP_WINDOW {
+            self.wake_worker();
+        }
         let remaining = buf.len() - copied;
         let direct = remaining.min(data.len());
         buf[copied..copied + direct].copy_from_slice(&data[..direct]);
@@ -191,83 +208,80 @@ impl Drop for TcpTunnel {
 }
 
 fn run_tcp_tunnel_worker(
-    mut stream: StreamOwned<ClientConnection, TcpStream>,
-    incoming_tx: mpsc::Sender<AtrResult<Vec<u8>>>,
+    mut stream: TlsStream,
+    incoming_tx: mpsc::SyncSender<AtrResult<Vec<u8>>>,
     write_rx: mpsc::Receiver<TcpTunnelCommand>,
     mut wake_rx: TcpStream,
+    queued: Arc<AtomicUsize>,
 ) {
-    let mut event_source = match TcpTunnelEventSource::new(&stream.sock, &wake_rx) {
-        Ok(event_source) => event_source,
-        Err(error) => {
-            let _ = incoming_tx.send(Err(error));
-            let _ = stream.sock.shutdown(Shutdown::Both);
-            return;
-        }
-    };
-
-    // Reading the connect status may have pulled the first data frames into
-    // rustls as well (servers that speak first, e.g. SSH banners, send them
-    // right behind the status). The socket will not become readable again
-    // for data that is already buffered, so deliver it before waiting.
-    if !drain_tcp_tunnel_frames(&mut stream, &incoming_tx) {
-        return;
-    }
-
-    loop {
-        if !drain_tcp_tunnel_commands(&mut stream, &write_rx) {
-            return;
-        }
-
-        let event = match event_source.wait() {
-            Ok(event) => event,
-            Err(error) => {
-                let _ = incoming_tx.send(Err(error));
-                let _ = stream.sock.shutdown(Shutdown::Both);
-                return;
+    let result = (|| -> AtrResult<()> {
+        let mut readiness = SocketReadiness::new(&stream.sock, &wake_rx)?;
+        let mut frames = Frames::new(
+            Wire::Tcp,
+            stream
+                .sock
+                .write_timeout()?
+                .unwrap_or(Duration::from_secs(20)),
+        );
+        let mut readable = true;
+        loop {
+            let writes_pending = match drain_tcp_tunnel_commands(&mut stream, &write_rx)? {
+                Batch::Closed => return Ok(()),
+                Batch::More => true,
+                Batch::Idle => false,
+            };
+            if queued.load(Ordering::Acquire) >= TCP_WINDOW {
+                // Ignore network readiness until the reader releases credit.
+                // Writes and close use the same wake socket and remain live.
+                if !writes_pending {
+                    wake_rx.set_nonblocking(false)?;
+                    let n = wake_rx.read(&mut [0; 64])?;
+                    wake_rx.set_nonblocking(true)?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    drain_wake_stream(&mut wake_rx);
+                }
+                readable = true;
+                continue;
             }
-        };
-
-        if event.wake_readable {
-            drain_wake_stream(&mut wake_rx);
-            if !drain_tcp_tunnel_commands(&mut stream, &write_rx) {
-                return;
+            let more = readable
+                && frames.drain(&mut stream, IO_BATCH, |mut bytes| {
+                    if let Some(TcpFrameRead::Data(data)) = read_tcp_frame(&mut bytes)? {
+                        if data.is_empty() {
+                            return Ok(true);
+                        }
+                        let charge = data.len().max(MIN_CHARGE);
+                        let total = queued.fetch_add(charge, Ordering::AcqRel) + charge;
+                        incoming_tx
+                            .try_send(Ok(data))
+                            .map_err(|_| AtrError::NetworkFailed("tcp reader stopped".into()))?;
+                        return Ok(total < TCP_WINDOW);
+                    }
+                    Ok(true)
+                })?;
+            if more || writes_pending {
+                readable = true;
+                continue;
+            }
+            let event = readiness.wait(frames.remaining()?)?;
+            readable = event.socket_readable;
+            if event.wake_readable {
+                drain_wake_stream(&mut wake_rx);
             }
         }
-
-        if event.socket_readable && !drain_tcp_tunnel_frames(&mut stream, &incoming_tx) {
-            return;
-        }
+    })();
+    if let Err(error) = result {
+        let _ = incoming_tx.try_send(Err(error));
     }
+    let _ = stream.sock.shutdown(Shutdown::Both);
 }
 
-fn drain_tcp_tunnel_frames(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
-    incoming_tx: &mpsc::Sender<AtrResult<Vec<u8>>>,
-) -> bool {
-    // One socket readiness event may decrypt multiple aTrust frames into rustls'
-    // internal buffer. Drain the already-available frames so interactive streams
-    // do not wait for the next client keystroke to flush buffered output.
-    let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(1)));
-    let result = loop {
-        match read_tcp_frame(stream) {
-            Ok(Some(TcpFrameRead::Data(data))) => {
-                if incoming_tx.send(Ok(data)).is_err() {
-                    break false;
-                }
-            }
-            Ok(Some(TcpFrameRead::Control)) => continue,
-            Ok(None) => break true,
-            Err(error) => {
-                let _ = incoming_tx.send(Err(error));
-                break false;
-            }
-        }
-    };
-    let _ = stream.sock.set_read_timeout(None);
-    if !result {
-        let _ = stream.sock.shutdown(Shutdown::Both);
-    }
-    result
+#[derive(Debug, PartialEq)]
+enum Batch {
+    Idle,
+    More,
+    Closed,
 }
 
 enum TcpFrameRead {
@@ -276,51 +290,33 @@ enum TcpFrameRead {
 }
 
 fn drain_tcp_tunnel_commands(
-    stream: &mut StreamOwned<ClientConnection, TcpStream>,
+    stream: &mut TlsStream,
     write_rx: &mpsc::Receiver<TcpTunnelCommand>,
-) -> bool {
-    while let Ok(command) = write_rx.try_recv() {
+) -> AtrResult<Batch> {
+    for _ in 0..IO_BATCH {
+        let Ok(command) = write_rx.try_recv() else {
+            return Ok(Batch::Idle);
+        };
         match command {
             TcpTunnelCommand::Write(data, ack_tx) => {
                 let result = write_tcp_payload(stream, &data);
-                let should_stop = result.is_err();
-                let _ = ack_tx.send(result);
-                if should_stop {
-                    let _ = stream.sock.shutdown(Shutdown::Both);
-                    return false;
-                }
+                let _ = ack_tx.send(result.clone());
+                result?;
             }
             TcpTunnelCommand::Close => {
-                let _ = stream.write_all(&[0x01, 0x01, 0x00, 0x00]);
-                let _ = stream.flush();
-                let _ = stream.sock.shutdown(Shutdown::Both);
-                return false;
+                stream.write_all(&[0x01, 0x01, 0x00, 0x00])?;
+                stream.flush()?;
+                return Ok(Batch::Closed);
             }
         }
     }
-    true
+    Ok(Batch::More)
 }
 
 #[derive(Debug, Clone, Copy)]
 struct TcpTunnelEvent {
     socket_readable: bool,
     wake_readable: bool,
-}
-
-struct TcpTunnelEventSource {
-    readiness: SocketReadiness,
-}
-
-impl TcpTunnelEventSource {
-    fn new(socket: &TcpStream, wake: &TcpStream) -> AtrResult<Self> {
-        Ok(Self {
-            readiness: SocketReadiness::new(socket, wake)?,
-        })
-    }
-
-    fn wait(&mut self) -> AtrResult<TcpTunnelEvent> {
-        self.readiness.wait(None)
-    }
 }
 
 /// Waits until a tunnel socket or its wake socket has data to read.
@@ -1483,7 +1479,9 @@ fn read_tunnel_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> AtrResult<bool>
                 if offset == 0 {
                     return Ok(false);
                 }
+                return Err(err.into());
             }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => return Err(AtrError::from(err)),
         }
     }
@@ -1491,7 +1489,7 @@ fn read_tunnel_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> AtrResult<bool>
 }
 
 fn read_tunnel_exact_blocking<R: Read>(reader: &mut R, buf: &mut [u8]) -> AtrResult<()> {
-    while !read_tunnel_exact(reader, buf)? {}
+    reader.read_exact(buf)?;
     Ok(())
 }
 
@@ -1509,7 +1507,7 @@ impl UdpTunnel {
         let remote_ip = resolve_ipv4(host)?;
         let local_ip = pick_local_ip(remote_ip);
         let local_port = pick_local_port(host, port);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(128);
         let close_flag = Arc::new(AtomicBool::new(false));
 
         {
@@ -1528,7 +1526,7 @@ impl UdpTunnel {
                     if let Some(payload) =
                         udp_payload_if_match(&packet, local_ip, local_port, remote_ip, port)
                     {
-                        let _ = tx_reader.send(payload);
+                        let _ = tx_reader.try_send(payload);
                     }
                 }
             });
@@ -1609,7 +1607,7 @@ pub struct L3Tunnel {
 #[derive(Debug)]
 struct L3TunnelState {
     client: AtrClient,
-    incoming_tx: mpsc::Sender<Vec<u8>>,
+    incoming_tx: mpsc::SyncSender<Vec<u8>>,
     remotes: Mutex<HashMap<String, Arc<L3Remote>>>,
     remote_creation: Mutex<()>,
     close_flag: Arc<AtomicBool>,
@@ -1618,7 +1616,7 @@ struct L3TunnelState {
 
 impl L3Tunnel {
     pub fn new(client: AtrClient) -> AtrResult<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(128);
         let state = Arc::new(L3TunnelState {
             client,
             incoming_tx: tx,
@@ -1674,27 +1672,13 @@ impl L3Tunnel {
 
     pub fn write_packet(&self, packet: &[u8]) -> AtrResult<usize> {
         let meta = parse_packet_meta(packet)?;
-        let decision = match meta.protocol {
-            ProtocolKind::Tcp => self
-                .state
-                .client
-                .route_tcp(&meta.dst_ip.to_string(), meta.dst_port),
-            ProtocolKind::Udp => self
-                .state
-                .client
-                .route_udp(&meta.dst_ip.to_string(), meta.dst_port),
-            ProtocolKind::Icmp => self.state.client.route_icmp(&meta.dst_ip.to_string()),
-        };
-        let hit = match decision {
-            RouteDecision::Managed(hit) => hit,
-            RouteDecision::Direct => {
-                return Err(AtrError::NotFound(format!(
-                    "resource not managed for {}",
-                    meta.dst_ip
-                )));
-            }
-        };
-
+        let hit = self
+            .state
+            .client
+            .ipv4_resource(meta.dst_ip, meta.dst_port, meta.protocol)
+            .ok_or_else(|| {
+                AtrError::NotFound(format!("resource not managed for {}", meta.dst_ip))
+            })?;
         let remote = self.state.remote_for(&hit.node_group_id)?;
         remote.write_packet(meta, &hit.app_id, &hit.node_group_id, packet)?;
         Ok(packet.len())
@@ -1705,9 +1689,13 @@ impl L3Tunnel {
             return Ok(());
         }
         crate::log::diag_log!("[libreatrust][l3] tunnel close requested");
-        if let Some(worker) = self.business_keepalive_worker.lock().unwrap().take() {
-            let _ = worker.join();
+        let keepalive = self.business_keepalive_worker.lock().unwrap().take();
+        if let Some(worker) = &keepalive {
+            worker.thread().unpark();
         }
+        // A concurrent first packet can still be opening a remote. Drain it
+        // too, and release pending auth waits before joining the keepalive.
+        let creation = self.state.remote_creation.lock().unwrap();
         let remotes: Vec<_> = self
             .state
             .remotes
@@ -1716,8 +1704,12 @@ impl L3Tunnel {
             .drain()
             .map(|(_, remote)| remote)
             .collect();
+        drop(creation);
         for remote in remotes {
             remote.close();
+        }
+        if let Some(worker) = keepalive {
+            let _ = worker.join();
         }
         crate::log::diag_log!("[libreatrust][l3] tunnel close completed");
         Ok(())
@@ -1874,11 +1866,12 @@ fn send_icmp_keepalive(
 }
 
 fn sleep_until_keepalive(close_flag: &AtomicBool, duration: Duration) {
-    let mut remaining = duration;
-    while remaining > Duration::ZERO && !close_flag.load(Ordering::SeqCst) {
-        let step = remaining.min(Duration::from_secs(1));
-        thread::sleep(step);
-        remaining = remaining.saturating_sub(step);
+    let start = Instant::now();
+    while !close_flag.load(Ordering::SeqCst) {
+        let Some(remaining) = duration.checked_sub(start.elapsed()) else {
+            break;
+        };
+        thread::park_timeout(remaining);
     }
 }
 
@@ -2038,45 +2031,13 @@ struct L3ClientInfo {
 
 #[derive(Debug)]
 struct L3Remote {
-    command_tx: mpsc::Sender<L3RemoteCommand>,
+    command_tx: mpsc::SyncSender<L3RemoteCommand>,
     wake_tx: Mutex<TcpStream>,
     info: L3ClientInfo,
     sign_key: Vec<u8>,
     conntracks: Arc<ConntrackMgr>,
     close_flag: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
-}
-
-struct L3BufferedStream {
-    reader: BufReader<StreamOwned<ClientConnection, TcpStream>>,
-}
-
-impl L3BufferedStream {
-    fn new(stream: StreamOwned<ClientConnection, TcpStream>) -> Self {
-        Self {
-            reader: BufReader::with_capacity(64 * 1024, stream),
-        }
-    }
-
-    fn socket(&self) -> &TcpStream {
-        &self.reader.get_ref().sock
-    }
-}
-
-impl Read for L3BufferedStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.reader.read(buf)
-    }
-}
-
-impl Write for L3BufferedStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.reader.get_mut().write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.reader.get_mut().flush()
-    }
 }
 
 #[derive(Debug)]
@@ -2100,7 +2061,7 @@ impl L3Remote {
         client: AtrClient,
         session: crate::types::SessionMaterial,
         addr: String,
-        incoming_tx: mpsc::Sender<Vec<u8>>,
+        incoming_tx: mpsc::SyncSender<Vec<u8>>,
         vip_list: Arc<Mutex<Vec<Ipv4Addr>>>,
     ) -> AtrResult<Self> {
         let mut stream = connect_tls(&addr, client.client_config())?;
@@ -2119,7 +2080,7 @@ impl L3Remote {
 
         let conntracks = Arc::new(ConntrackMgr::new());
         let close_flag = Arc::new(AtomicBool::new(false));
-        let (command_tx, command_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::sync_channel(128);
         let (wake_rx, wake_tx) = tcp_stream_pair()?;
         let worker_conntracks = conntracks.clone();
         let worker_close = close_flag.clone();
@@ -2184,7 +2145,7 @@ impl L3Remote {
             .unwrap()
             .clone()
             .ok_or_else(|| AtrError::InvalidState("missing connect token".into()))?;
-        let payload = build_data_payload(&token, &[pkt.to_vec()]);
+        let payload = build_data_payload(&token, &[pkt]);
         self.enqueue_payload(payload)
     }
 
@@ -2206,12 +2167,12 @@ impl L3Remote {
             self.send_auth_request(ct, meta)?;
         }
         let mut guard = ct.auth_result.lock().unwrap();
-        let deadline = SystemTime::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             if let Some(result) = guard.clone() {
                 return result;
             }
-            let now = SystemTime::now();
+            let now = Instant::now();
             if now >= deadline {
                 // Use the opaque conntrack id rather than `ct.key`, which
                 // embeds the real destination IP:port the user is visiting.
@@ -2220,9 +2181,7 @@ impl L3Remote {
                     ct.auth_id
                 )));
             }
-            let remaining = deadline
-                .duration_since(now)
-                .unwrap_or(Duration::from_secs(0));
+            let remaining = deadline.saturating_duration_since(now);
             let (next, _) = ct.auth_cv.wait_timeout(guard, remaining).unwrap();
             guard = next;
         }
@@ -2339,7 +2298,7 @@ fn authenticate_l3_stream(
 
 fn run_l3_remote_worker(
     stream: StreamOwned<ClientConnection, TcpStream>,
-    incoming_tx: mpsc::Sender<Vec<u8>>,
+    incoming_tx: mpsc::SyncSender<Vec<u8>>,
     command_rx: mpsc::Receiver<L3RemoteCommand>,
     mut wake_rx: TcpStream,
     conntracks: Arc<ConntrackMgr>,
@@ -2349,9 +2308,9 @@ fn run_l3_remote_worker(
     crate::log::diag_log!(
         "[libreatrust][l3] I/O worker started heartbeat_secs={} read_batch_frames={}",
         L3_PROTOCOL_HEARTBEAT_INTERVAL.as_secs(),
-        L3_READ_BATCH_FRAMES
+        IO_BATCH
     );
-    let mut stream = L3BufferedStream::new(stream);
+    let mut stream = stream;
     let result = run_l3_remote_worker_inner(
         &mut stream,
         &incoming_tx,
@@ -2369,30 +2328,34 @@ fn run_l3_remote_worker(
         }
     };
     conntracks.fail_pending(failure);
-    let _ = stream.socket().shutdown(Shutdown::Both);
+    let _ = stream.sock.shutdown(Shutdown::Both);
     crate::log::diag_log!("[libreatrust][l3] I/O worker stopped");
 }
 
 fn run_l3_remote_worker_inner(
-    stream: &mut L3BufferedStream,
-    incoming_tx: &mpsc::Sender<Vec<u8>>,
+    stream: &mut TlsStream,
+    incoming_tx: &mpsc::SyncSender<Vec<u8>>,
     command_rx: &mpsc::Receiver<L3RemoteCommand>,
     wake_rx: &mut TcpStream,
     conntracks: &Arc<ConntrackMgr>,
     vip_list: &Arc<Mutex<Vec<Ipv4Addr>>>,
 ) -> AtrResult<()> {
-    let mut readiness = SocketReadiness::new(stream.socket(), wake_rx)?;
+    let mut readiness = SocketReadiness::new(&stream.sock, wake_rx)?;
     let mut next_heartbeat = Instant::now() + L3_PROTOCOL_HEARTBEAT_INTERVAL;
     let mut liveness = L3Liveness::new(Instant::now());
-    // Frames that arrived with the handshake may already sit in rustls'
-    // buffer, where socket readiness cannot report them: read first.
-    let mut continue_reading = true;
-
+    let mut frames = Frames::new(
+        Wire::L3,
+        stream
+            .sock
+            .write_timeout()?
+            .unwrap_or(Duration::from_secs(20)),
+    );
+    let mut readable = true;
     loop {
-        if !drain_l3_remote_commands(stream, command_rx)? {
+        let writes = drain_l3_remote_commands(stream, command_rx)?;
+        if writes == Batch::Closed {
             return Ok(());
         }
-
         if Instant::now() >= next_heartbeat {
             stream.write_all(&[0x05, 0x15, 0x00, 0x00])?;
             stream.flush()?;
@@ -2407,39 +2370,26 @@ fn run_l3_remote_worker_inner(
             )));
         }
 
-        if continue_reading {
-            continue_reading = drain_l3_remote_frames(
-                stream,
-                incoming_tx,
-                conntracks,
-                vip_list,
-                &mut liveness,
-                L3_READ_BATCH_FRAMES,
-            )?;
+        let more = readable
+            && frames.drain(stream, IO_BATCH, |bytes| {
+                if let Some(frame) = decode_l3_frame(bytes)? {
+                    liveness.record_frame(frame.cmd, Instant::now());
+                    handle_l3_remote_frame(frame, incoming_tx, conntracks, vip_list)?;
+                }
+                Ok(true)
+            })?;
+        if more || writes == Batch::More {
+            readable = true;
             continue;
         }
-
-        let timeout = next_heartbeat.saturating_duration_since(Instant::now());
-        let TcpTunnelEvent {
-            socket_readable,
-            wake_readable,
-        } = readiness.wait(Some(timeout))?;
-
-        if wake_readable {
-            drain_wake_stream(wake_rx);
-            if !drain_l3_remote_commands(stream, command_rx)? {
-                return Ok(());
-            }
+        let mut timeout = next_heartbeat.saturating_duration_since(Instant::now());
+        if let Some(remaining) = frames.remaining()? {
+            timeout = timeout.min(remaining);
         }
-        if socket_readable {
-            continue_reading = drain_l3_remote_frames(
-                stream,
-                incoming_tx,
-                conntracks,
-                vip_list,
-                &mut liveness,
-                L3_READ_BATCH_FRAMES,
-            )?;
+        let event = readiness.wait(Some(timeout))?;
+        readable = event.socket_readable;
+        if event.wake_readable {
+            drain_wake_stream(wake_rx);
         }
     }
 }
@@ -2482,53 +2432,26 @@ impl L3Liveness {
 fn drain_l3_remote_commands<W: Write>(
     stream: &mut W,
     command_rx: &mpsc::Receiver<L3RemoteCommand>,
-) -> AtrResult<bool> {
-    while let Ok(command) = command_rx.try_recv() {
-        match command {
-            L3RemoteCommand::Write(payload) => {
-                stream.write_all(&payload).map_err(AtrError::from)?;
+) -> AtrResult<Batch> {
+    for _ in 0..IO_BATCH {
+        match command_rx.try_recv() {
+            Ok(L3RemoteCommand::Write(payload)) => stream.write_all(&payload)?,
+            Ok(L3RemoteCommand::Close) | Err(mpsc::TryRecvError::Disconnected) => {
+                return Ok(Batch::Closed);
             }
-            L3RemoteCommand::Close => return Ok(false),
+            Err(mpsc::TryRecvError::Empty) => {
+                stream.flush()?;
+                return Ok(Batch::Idle);
+            }
         }
     }
-    stream.flush().map_err(AtrError::from)?;
-    Ok(true)
-}
-
-fn drain_l3_remote_frames(
-    stream: &mut L3BufferedStream,
-    incoming_tx: &mpsc::Sender<Vec<u8>>,
-    conntracks: &Arc<ConntrackMgr>,
-    vip_list: &Arc<Mutex<Vec<Ipv4Addr>>>,
-    liveness: &mut L3Liveness,
-    frame_limit: usize,
-) -> AtrResult<bool> {
-    stream
-        .socket()
-        .set_read_timeout(Some(Duration::from_millis(1)))?;
-    let result = (|| {
-        for _ in 0..frame_limit {
-            let Some(frame) = read_l3_frame_available(stream)? else {
-                return Ok(false);
-            };
-            liveness.record_frame(frame.cmd, Instant::now());
-            handle_l3_remote_frame(frame, incoming_tx, conntracks, vip_list)?;
-        }
-        Ok(true)
-    })();
-    let reset_result = stream
-        .socket()
-        .set_read_timeout(None)
-        .map_err(AtrError::from);
-    match (result, reset_result) {
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(more), Ok(())) => Ok(more),
-    }
+    stream.flush()?;
+    Ok(Batch::More)
 }
 
 fn handle_l3_remote_frame(
     frame: Frame,
-    incoming_tx: &mpsc::Sender<Vec<u8>>,
+    incoming_tx: &mpsc::SyncSender<Vec<u8>>,
     conntracks: &Arc<ConntrackMgr>,
     vip_list: &Arc<Mutex<Vec<Ipv4Addr>>>,
 ) -> AtrResult<()> {
@@ -2536,9 +2459,10 @@ fn handle_l3_remote_frame(
         0x94 => match decode_l3_data_payload(&frame.payload, frame.data_mode) {
             Ok(packets) => {
                 for packet in packets {
-                    incoming_tx.send(packet).map_err(|_| {
-                        AtrError::NetworkFailed("l3 packet receiver stopped".into())
-                    })?;
+                    // Raw IP is lossy. Never stall auth or heartbeat behind a full packet queue.
+                    if let Err(mpsc::TrySendError::Disconnected(_)) = incoming_tx.try_send(packet) {
+                        return Err(AtrError::NetworkFailed("l3 packet receiver stopped".into()));
+                    }
                 }
             }
             Err(error) => {
@@ -2681,110 +2605,29 @@ impl ServerCertVerifier for NoVerifier {
     }
 }
 
-fn read_l3_frame_available<R: Read>(stream: &mut R) -> AtrResult<Option<Frame>> {
-    loop {
-        let mut header = [0u8; 2];
-        if !read_tunnel_exact(stream, &mut header)? {
-            return Ok(None);
+// Frames has already validated the wire length. In token mode the second
+// lookahead byte is padding and is omitted from the logical payload.
+fn decode_l3_frame(bytes: &[u8]) -> AtrResult<Option<Frame>> {
+    let (cmd, status, payload, data_mode) = match bytes {
+        [0x53, 0, ..] => return Ok(None),
+        [5, cmd @ (0x93 | 0x96), status, _, _, rest @ ..] => {
+            (*cmd, *status, rest.to_vec(), DataMode::Len)
         }
-        match header {
-            [0x05, cmd] if cmd == 0x93 || cmd == 0x96 => {
-                let mut status_len = [0u8; 3];
-                read_tunnel_exact_blocking(stream, &mut status_len)?;
-                let status = status_len[0];
-                let len = u16::from_be_bytes([status_len[1], status_len[2]]) as usize;
-                let mut payload = vec![0u8; len];
-                if len > 0 {
-                    read_tunnel_exact_blocking(stream, &mut payload)?;
-                }
-                return Ok(Some(Frame {
-                    cmd,
-                    status,
-                    payload,
-                    data_mode: DataMode::Len,
-                }));
-            }
-            [0x05, 0x94] => {
-                let (payload, mode) = read_data_resp_payload(stream)?;
-                return Ok(Some(Frame {
-                    cmd: 0x94,
-                    status: 0,
-                    payload,
-                    data_mode: mode,
-                }));
-            }
-            [0x05, cmd] => {
-                let mut len_bytes = [0u8; 2];
-                read_tunnel_exact_blocking(stream, &mut len_bytes)?;
-                let len = u16::from_be_bytes(len_bytes) as usize;
-                let mut payload = vec![0u8; len];
-                if len > 0 {
-                    read_tunnel_exact_blocking(stream, &mut payload)?;
-                }
-                return Ok(Some(Frame {
-                    cmd,
-                    status: 0,
-                    payload,
-                    data_mode: DataMode::Len,
-                }));
-            }
-            [0x53, 0x00] => {
-                let mut len_bytes = [0u8; 2];
-                read_tunnel_exact_blocking(stream, &mut len_bytes)?;
-                let len = u16::from_be_bytes(len_bytes) as usize;
-                let mut payload = vec![0u8; len];
-                if len > 0 {
-                    read_tunnel_exact_blocking(stream, &mut payload)?;
-                }
-                continue;
-            }
-            _ => {
-                return Err(AtrError::ParseFailed(format!(
-                    "unexpected frame header {:02x} {:02x}",
-                    header[0], header[1]
-                )));
-            }
+        [5, 0x94, hi, lo, rest @ ..] if !(1..=4096).contains(&u16::from_be_bytes([*hi, *lo])) => {
+            let mut payload = Vec::with_capacity(1 + rest.len());
+            payload.push(*hi);
+            payload.extend_from_slice(rest);
+            (0x94, 0, payload, DataMode::Token)
         }
-    }
-}
-
-fn read_data_resp_payload<R: Read>(stream: &mut R) -> AtrResult<(Vec<u8>, DataMode)> {
-    let mut peek = [0u8; 2];
-    read_tunnel_exact_blocking(stream, &mut peek)?;
-    let payload_len = u16::from_be_bytes(peek) as usize;
-    if payload_len > 0 && payload_len <= 4096 {
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            read_tunnel_exact_blocking(stream, &mut payload)?;
-        }
-        return Ok((payload, DataMode::Len));
-    }
-
-    let token_len = peek[0] as usize;
-    let mut payload = vec![peek[0]];
-    if token_len > 0 {
-        let mut token = vec![0u8; token_len];
-        read_tunnel_exact_blocking(stream, &mut token)?;
-        payload.extend_from_slice(&token);
-    }
-    let mut reserved = [0u8; 2];
-    read_tunnel_exact_blocking(stream, &mut reserved)?;
-    payload.extend_from_slice(&reserved);
-    let mut count = [0u8; 1];
-    read_tunnel_exact_blocking(stream, &mut count)?;
-    payload.extend_from_slice(&count);
-    for _ in 0..count[0] {
-        let mut len_bytes = [0u8; 2];
-        read_tunnel_exact_blocking(stream, &mut len_bytes)?;
-        payload.extend_from_slice(&len_bytes);
-        let plen = u16::from_be_bytes(len_bytes) as usize;
-        if plen > 0 {
-            let mut pkt = vec![0u8; plen];
-            read_tunnel_exact_blocking(stream, &mut pkt)?;
-            payload.extend_from_slice(&pkt);
-        }
-    }
-    Ok((payload, DataMode::Token))
+        [5, cmd, _, _, rest @ ..] => (*cmd, 0, rest.to_vec(), DataMode::Len),
+        _ => return Err(AtrError::ParseFailed("unexpected L3 frame header".into())),
+    };
+    Ok(Some(Frame {
+        cmd,
+        status,
+        payload,
+        data_mode,
+    }))
 }
 
 fn build_auth_request(
@@ -2950,7 +2793,7 @@ fn wrap_auth_req_data(payload: &[u8], addr_type: u8) -> Vec<u8> {
     buf
 }
 
-fn build_data_payload(token: &str, packets: &[Vec<u8>]) -> Vec<u8> {
+fn build_data_payload(token: &str, packets: &[&[u8]]) -> Vec<u8> {
     let token_bytes = token.as_bytes();
     let mut payload_len = 1 + token_bytes.len() + 2 + 1;
     for pkt in packets {
@@ -3596,9 +3439,10 @@ mod tests {
     fn returns_cached_tcp_data_without_waiting_for_another_frame() {
         let (incoming_tx, incoming_rx) = mpsc::channel();
         incoming_tx.send(Ok(vec![1, 2, 3, 4, 5])).unwrap();
-        let (write_tx, write_rx) = mpsc::channel();
+        let (write_tx, write_rx) = mpsc::sync_channel(super::IO_BATCH);
         let (_wake_rx, wake_tx) = tcp_stream_pair().unwrap();
         let tunnel = TcpTunnel {
+            queued: Arc::new(super::AtomicUsize::new(1024)),
             incoming_rx: Mutex::new(incoming_rx),
             write_tx,
             wake_tx: Mutex::new(wake_tx),
@@ -3620,6 +3464,56 @@ mod tests {
     }
 
     #[test]
+    fn l3_write_batches_yield_without_losing_commands() {
+        let (tx, rx) = mpsc::sync_channel(super::IO_BATCH + 1);
+        for i in 0..=super::IO_BATCH {
+            tx.send(L3RemoteCommand::Write(vec![i as u8])).unwrap();
+        }
+        let mut bytes = Vec::new();
+        assert_eq!(
+            drain_l3_remote_commands(&mut bytes, &rx).unwrap(),
+            super::Batch::More
+        );
+        assert_eq!(bytes.len(), super::IO_BATCH);
+        assert_eq!(
+            drain_l3_remote_commands(&mut bytes, &rx).unwrap(),
+            super::Batch::Idle
+        );
+        assert_eq!(bytes, (0..=super::IO_BATCH as u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn full_l3_queue_can_still_process_control_frames() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(vec![9]).unwrap();
+        let ct = Arc::new(super::ConntrackMgr::new());
+        let ips = Arc::new(Mutex::new(Vec::new()));
+        for cmd in [0x94, L3_HEARTBEAT_REPLY_CMD] {
+            let frame = super::Frame {
+                cmd,
+                status: 0,
+                payload: ipv4_packet(),
+                data_mode: DataMode::Len,
+            };
+            super::handle_l3_remote_frame(frame, &tx, &ct, &ips).unwrap();
+        }
+        assert_eq!(rx.try_recv().unwrap(), vec![9]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn l3_token_frames_preserve_packet_boundaries() {
+        let frame = super::decode_l3_frame(&[5, 0x94, 0, 0, 0, 0, 2, 0, 1, 42, 0, 2, 11, 22])
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.data_mode, DataMode::Token);
+        assert_eq!(
+            super::parse_data_payload(&frame.payload).unwrap(),
+            [vec![42], vec![11, 22]]
+        );
+    }
+
+    #[test]
     fn l3_liveness_only_expires_after_heartbeat_replies_were_seen() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
@@ -3637,7 +3531,7 @@ mod tests {
 
     #[test]
     fn l3_io_worker_batches_queued_writes_in_order() {
-        let (command_tx, command_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::sync_channel(128);
         command_tx
             .send(L3RemoteCommand::Write(vec![1, 2, 3]))
             .unwrap();
@@ -3645,7 +3539,10 @@ mod tests {
         command_tx.send(L3RemoteCommand::Close).unwrap();
 
         let mut output = Vec::new();
-        assert!(!drain_l3_remote_commands(&mut output, &command_rx).unwrap());
+        assert_eq!(
+            drain_l3_remote_commands(&mut output, &command_rx).unwrap(),
+            super::Batch::Closed
+        );
         assert_eq!(output, [1, 2, 3, 4, 5]);
     }
 
@@ -3743,9 +3640,10 @@ mod tests {
             let data: Vec<u8> = frame.map(|n| (n % 251) as u8).collect();
             incoming_tx.send(Ok(data)).unwrap();
         }
-        let (write_tx, _write_rx) = mpsc::channel();
+        let (write_tx, _write_rx) = mpsc::sync_channel(super::IO_BATCH);
         let (_wake_rx, wake_tx) = tcp_stream_pair().unwrap();
         let tunnel = TcpTunnel {
+            queued: Arc::new(super::AtomicUsize::new(2048)),
             incoming_rx: Mutex::new(incoming_rx),
             write_tx,
             wake_tx: Mutex::new(wake_tx),
@@ -3777,13 +3675,17 @@ mod tests {
     }
 
     #[test]
-    fn tcp_tunnel_worker_exchanges_data_through_fake_tls_node() {
+    fn tcp_tls_worker_handles_writes_resume_and_close_under_backpressure() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let node_port = listener.local_addr().unwrap().port();
         let node = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            tcp.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
             let key_pair = rcgen::KeyPair::generate().unwrap();
             let params = rcgen::CertificateParams::new(vec!["fake-node".into()]).unwrap();
             let cert = params.self_signed(&key_pair).unwrap();
@@ -3822,12 +3724,26 @@ mod tests {
 
             tls.write_all(&[0x01, 0x00, 0x00, 0x05]).unwrap();
             tls.write_all(b"hello").unwrap();
+            // Fill the receive budget, then require an upload before sending
+            // the remainder of a deliberately split frame.
+            let send_window =
+                |tls: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>| {
+                    for i in 0..super::TCP_WINDOW / 8192 {
+                        tls.write_all(&[1, 0, 32, 0]).unwrap();
+                        tls.write_all(&[i as u8; 8192]).unwrap();
+                    }
+                    tls.flush().unwrap();
+                };
+            send_window(&mut tls);
+            tls.write_all(&[1, 0, 0]).unwrap();
             let mut frame = [0u8; 4];
             tls.read_exact(&mut frame).unwrap();
             assert_eq!(&frame, &[0x01, 0x00, 0x00, 0x05]);
             let mut payload = [0u8; 5];
             tls.read_exact(&mut payload).unwrap();
             assert_eq!(&payload, b"world");
+            tls.write_all(&[1, 42]).unwrap();
+            send_window(&mut tls);
             let mut close = [0u8; 4];
             tls.read_exact(&mut close).unwrap();
             assert_eq!(&close, &[0x01, 0x01, 0x00, 0x00]);
@@ -3871,8 +3787,45 @@ mod tests {
         let mut received = [0u8; 5];
         assert_eq!(tunnel.read(&mut received).unwrap(), 5);
         assert_eq!(&received, b"hello");
+        let wait_full = || {
+            let start = std::time::Instant::now();
+            while tunnel.queued.load(super::Ordering::Acquire) < super::TCP_WINDOW {
+                assert!(start.elapsed() < std::time::Duration::from_secs(4));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        wait_full();
         assert_eq!(tunnel.write(b"world").unwrap(), 5);
+        let mut chunk = [0u8; 8192];
+        for i in 0..super::TCP_WINDOW / chunk.len() {
+            assert_eq!(tunnel.read(&mut chunk).unwrap(), chunk.len());
+            assert!(chunk.iter().all(|&b| b == i as u8));
+        }
+        assert_eq!(tunnel.read(&mut chunk).unwrap(), 1);
+        assert_eq!(chunk[0], 42);
+        wait_full();
         tunnel.close().unwrap();
         node.join().unwrap();
     }
+}
+
+#[test]
+fn partial_header_timeout_is_not_retried() {
+    struct Mock(usize);
+    impl Read for Mock {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => {
+                    b[0] = 1;
+                    Ok(1)
+                }
+                2..=101 => Err(ErrorKind::TimedOut.into()),
+                _ => Ok(0),
+            }
+        }
+    }
+    let mut m = Mock(0);
+    assert!(read_tcp_frame(&mut m).is_err());
+    assert_eq!(m.0, 2);
 }

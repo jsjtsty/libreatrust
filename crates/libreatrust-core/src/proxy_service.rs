@@ -84,6 +84,33 @@ impl std::fmt::Debug for EventListenerSlot {
     }
 }
 
+// Keep both directions interruptible even after the client has sent FIN.
+#[derive(Debug)]
+struct RelaySockets(Mutex<Option<Vec<TcpStream>>>);
+
+impl RelaySockets {
+    fn new(client: &TcpStream) -> std::io::Result<Self> {
+        Ok(Self(Mutex::new(Some(vec![client.try_clone()?]))))
+    }
+
+    fn attach(&self, remote: &TcpStream) -> AtrResult<()> {
+        let mut guard = self.0.lock().unwrap();
+        let sockets = guard
+            .as_mut()
+            .ok_or_else(|| AtrError::InvalidState("proxy stopped".into()))?;
+        sockets.push(remote.try_clone()?);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        if let Some(sockets) = self.0.lock().unwrap().take() {
+            for socket in sockets {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ProxyService {
     endpoint: SocketAddr,
@@ -97,7 +124,7 @@ pub struct ProxyService {
     event_listener: EventListenerSlot,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     connections: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
-    active_sockets: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    active_sockets: Arc<Mutex<HashMap<u64, Arc<RelaySockets>>>>,
     keepalive_l3: Mutex<Option<L3Tunnel>>,
 }
 
@@ -189,8 +216,8 @@ impl ProxyService {
 
     pub fn stop(&self) -> AtrResult<()> {
         self.stop.store(true, Ordering::SeqCst);
-        for stream in self.active_sockets.lock().unwrap().values() {
-            let _ = stream.shutdown(Shutdown::Both);
+        for sockets in self.active_sockets.lock().unwrap().values() {
+            sockets.stop();
         }
         let _ = TcpStream::connect_timeout(&self.endpoint, Duration::from_millis(100));
         if let Some(worker) = self.worker.lock().unwrap().take() {
@@ -278,7 +305,7 @@ fn run_listener(
     last_event: Arc<Mutex<Option<ProxyServiceEvent>>>,
     event_listener: EventListenerSlot,
     connections: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
-    active_sockets: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    active_sockets: Arc<Mutex<HashMap<u64, Arc<RelaySockets>>>>,
 ) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -296,8 +323,15 @@ fn run_listener(
                 let upload = managed_upload_bytes.clone();
                 let download = managed_download_bytes.clone();
                 let connection_id = total_connections.fetch_add(1, Ordering::Relaxed) + 1;
-                if let Ok(socket) = stream.try_clone() {
-                    active_sockets.lock().unwrap().insert(connection_id, socket);
+                let Ok(sockets) = RelaySockets::new(&stream).map(Arc::new) else {
+                    continue;
+                };
+                {
+                    let mut map = active_sockets.lock().unwrap();
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    map.insert(connection_id, sockets.clone());
                 }
                 active.fetch_add(1, Ordering::Relaxed);
                 let worker_active = active.clone();
@@ -305,7 +339,7 @@ fn run_listener(
                     .name("libreatrust-proxy-conn".into())
                     .spawn(move || {
                         if let Err(err) =
-                            handle_connection(stream, client, config, upload, download)
+                            handle_connection(stream, client, config, upload, download, &sockets)
                         {
                             crate::log::diag_log!("[libreatrust][proxy] connection failed: {err}");
                             record_proxy_error(&error_slot, &event_slot, &listener_slot, err);
@@ -372,6 +406,7 @@ fn handle_connection(
     config: ProxyServiceConfig,
     managed_upload_bytes: Arc<AtomicU64>,
     managed_download_bytes: Arc<AtomicU64>,
+    sockets: &RelaySockets,
 ) -> AtrResult<()> {
     client_stream.set_nodelay(true)?;
     if config.idle_timeout_ms > 0 {
@@ -393,6 +428,7 @@ fn handle_connection(
             config,
             managed_upload_bytes,
             managed_download_bytes,
+            sockets,
         ),
         _ if config.enable_http => handle_http(
             client_stream,
@@ -401,6 +437,7 @@ fn handle_connection(
             config,
             managed_upload_bytes,
             managed_download_bytes,
+            sockets,
         ),
         _ => Err(AtrError::InvalidArgument(
             "unsupported proxy protocol".into(),
@@ -415,6 +452,7 @@ fn handle_socks5(
     config: ProxyServiceConfig,
     managed_upload_bytes: Arc<AtomicU64>,
     managed_download_bytes: Arc<AtomicU64>,
+    sockets: &RelaySockets,
 ) -> AtrResult<()> {
     while parse_socks5_greeting(&buffer)?.is_none() {
         append_read(&mut client_stream, &mut buffer)?;
@@ -444,7 +482,7 @@ fn handle_socks5(
         request.port,
         request.leftover.len()
     );
-    match open_proxy_target(&client, &request.host, request.port, &config) {
+    match open_proxy_target(&client, &request.host, request.port, &config, sockets) {
         Ok(remote) => {
             client_stream.write_all(&socks5_reply(0x00))?;
             client_stream.flush()?;
@@ -477,6 +515,7 @@ fn handle_http(
     config: ProxyServiceConfig,
     managed_upload_bytes: Arc<AtomicU64>,
     managed_download_bytes: Arc<AtomicU64>,
+    sockets: &RelaySockets,
 ) -> AtrResult<()> {
     while find_header_end(&buffer).is_none() {
         append_read(&mut client_stream, &mut buffer)?;
@@ -491,7 +530,7 @@ fn handle_http(
     if request.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(&request.target, 443)?;
         crate::log::diag_log!("[libreatrust][proxy] http CONNECT target={host}:{port}");
-        match open_proxy_target(&client, &host, port, &config) {
+        match open_proxy_target(&client, &host, port, &config, sockets) {
             Ok(remote) => {
                 client_stream.write_all(
                     b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: NulConnect\r\n\r\n",
@@ -527,7 +566,7 @@ fn handle_http(
             "[libreatrust][proxy] http request target={host}:{port} rewritten={}B",
             rewritten.len()
         );
-        let remote = match open_proxy_target(&client, &host, port, &config) {
+        let remote = match open_proxy_target(&client, &host, port, &config, sockets) {
             Ok(remote) => remote,
             Err(err) => {
                 let _ = client_stream.write_all(
@@ -609,6 +648,7 @@ fn open_proxy_target(
     host: &str,
     port: u16,
     config: &ProxyServiceConfig,
+    sockets: &RelaySockets,
 ) -> AtrResult<ProxyRemote> {
     let route = resolved_tcp_route(client, host, port)?;
     match route.decision {
@@ -634,6 +674,7 @@ fn open_proxy_target(
                 client.client_config(),
             )?;
             stream.set_nodelay(true)?;
+            sockets.attach(&stream)?;
             Ok(ProxyRemote::Direct(stream))
         }
     }
@@ -767,29 +808,34 @@ fn relay(
                         "[libreatrust][proxy] relay direct client->remote failed: {err}"
                     );
                 }
-                // Wake the peer-reading relay as well. Shutting down only the
-                // write half can leave ProxyService::stop waiting forever on
-                // a browser keep-alive connection.
-                let _ = remote_writer.shutdown(Shutdown::Both);
+                // EOF only closes the request direction. Service shutdown
+                // explicitly interrupts both sockets via RelaySockets.
+                let _ = remote_writer.shutdown(if result.is_ok() {
+                    Shutdown::Write
+                } else {
+                    Shutdown::Both
+                });
                 let _ = client_reader.shutdown(Shutdown::Read);
                 result
             });
-            let downstream = thread::spawn(move || {
+            let down = {
                 let result = copy_tcp_to_tcp(&mut remote_reader, &mut client_writer);
                 if let Err(err) = &result {
                     crate::log::diag_log!(
                         "[libreatrust][proxy] relay direct remote->client failed: {err}"
                     );
                 }
-                let _ = client_writer.shutdown(Shutdown::Write);
-                let _ = remote_reader.shutdown(Shutdown::Read);
+                if result.is_err() {
+                    let _ = client_writer.shutdown(Shutdown::Both);
+                    let _ = remote_reader.shutdown(Shutdown::Both);
+                } else {
+                    let _ = client_writer.shutdown(Shutdown::Write);
+                    let _ = remote_reader.shutdown(Shutdown::Read);
+                }
                 result
-            });
+            };
             let up = upstream.join().unwrap_or_else(|_| {
                 Err(AtrError::Internal("client-to-remote relay panicked".into()))
-            });
-            let down = downstream.join().unwrap_or_else(|_| {
-                Err(AtrError::Internal("remote-to-client relay panicked".into()))
             });
             up.and(down)
         }
@@ -811,7 +857,7 @@ fn relay(
                 let _ = tunnel_writer.close();
                 result
             });
-            let downstream = thread::spawn(move || {
+            let down = {
                 let result = copy_tunnel_to_tcp(
                     tunnel.as_ref(),
                     &mut client_writer,
@@ -825,12 +871,9 @@ fn relay(
                 let _ = client_writer.shutdown(Shutdown::Both);
                 let _ = tunnel_shutdown.close();
                 result
-            });
+            };
             let up = upstream.join().unwrap_or_else(|_| {
                 Err(AtrError::Internal("client-to-tunnel relay panicked".into()))
-            });
-            let down = downstream.join().unwrap_or_else(|_| {
-                Err(AtrError::Internal("tunnel-to-client relay panicked".into()))
             });
             up.and(down)
         }
@@ -1248,10 +1291,11 @@ mod tests {
     }
 
     #[test]
-    fn direct_relay_stops_when_client_socket_is_shutdown() {
+    fn direct_relay_stops_when_service_is_stopped() {
         let (browser, proxy_client) = connected_pair();
-        let stop_socket = proxy_client.try_clone().unwrap();
+        let sockets = super::RelaySockets::new(&proxy_client).unwrap();
         let (proxy_remote, remote_peer) = connected_pair();
+        sockets.attach(&proxy_remote).unwrap();
         let (done_tx, done_rx) = mpsc::channel();
 
         let worker = thread::spawn(move || {
@@ -1268,7 +1312,8 @@ mod tests {
         // server would. Proxy shutdown must still wake both relay directions.
         let _browser = browser;
         let _remote_peer = remote_peer;
-        stop_socket.shutdown(Shutdown::Both).unwrap();
+        sockets.stop();
+        assert!(sockets.attach(&_remote_peer).is_err());
 
         let result = done_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1277,6 +1322,32 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[test]
+    fn direct_relay_preserves_response_after_request_fin() {
+        let (mut browser, proxy_client) = connected_pair();
+        let (proxy_remote, mut peer) = connected_pair();
+        thread::spawn(move || {
+            let _ = relay(
+                proxy_client,
+                ProxyRemote::Direct(proxy_remote),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+            );
+        });
+        browser
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        browser.write_all(b"request").unwrap();
+        browser.shutdown(Shutdown::Write).unwrap();
+        let mut req = Vec::new();
+        peer.read_to_end(&mut req).unwrap();
+        assert_eq!(req, b"request");
+        peer.write_all(b"reply").unwrap();
+        drop(peer);
+        let mut resp = Vec::new();
+        browser.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"reply");
+    }
     fn test_client() -> AtrClient {
         AtrClient::new(ClientConfig {
             server_host: "127.0.0.1".into(),

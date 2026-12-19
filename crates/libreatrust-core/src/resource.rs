@@ -231,6 +231,66 @@ pub fn parse_resource_bytes(resource: &[u8], service_host: &str) -> AtrResult<Re
     Ok(snapshot)
 }
 
+/// Sorted start addresses and prefix maxima allow skipping disjoint ranges.
+/// Keep the original index to preserve first-match priority for overlaps.
+#[derive(Debug, Default)]
+pub(crate) struct Ipv4Routes {
+    ranges: Vec<(Ipv4Addr, Ipv4Addr, usize)>,
+    nodes: std::collections::HashSet<(Ipv4Addr, u16)>,
+}
+
+impl Ipv4Routes {
+    pub fn new(snapshot: &ResourceSnapshot) -> Self {
+        let mut ranges: Vec<_> = snapshot
+            .ip_resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.ip_min, r.ip_max, i))
+            .collect();
+        ranges.sort_unstable();
+        let mut max = Ipv4Addr::UNSPECIFIED;
+        for (_, end, _) in &mut ranges {
+            max = max.max(*end);
+            *end = max;
+        }
+        let nodes = snapshot
+            .node_groups
+            .values()
+            .flatten()
+            .filter_map(|endpoint| {
+                let (host, port) = split_host_port(endpoint)?;
+                Some((host.parse().ok()?, port))
+            })
+            .collect();
+        Self { ranges, nodes }
+    }
+
+    pub fn lookup<'a>(
+        &self,
+        snapshot: &'a ResourceSnapshot,
+        ip: Ipv4Addr,
+        port: u16,
+        protocol: ProtocolKind,
+    ) -> Option<&'a IpResource> {
+        if self.nodes.contains(&(ip, port)) {
+            return None;
+        }
+        let end = self.ranges.partition_point(|r| r.0 <= ip);
+        let start = self.ranges[..end].partition_point(|r| r.1 < ip);
+        self.ranges[start..end]
+            .iter()
+            .map(|r| r.2)
+            .filter(|&i| {
+                let rule = &snapshot.ip_resources[i];
+                ip <= rule.ip_max
+                    && protocol_matches(&rule.protocol, protocol)
+                    && ports_match(rule.port_min, rule.port_max, port, protocol)
+            })
+            .min()
+            .map(|i| &snapshot.ip_resources[i])
+    }
+}
+
 pub(crate) fn route(
     snapshot: &ResourceSnapshot,
     host: &str,
